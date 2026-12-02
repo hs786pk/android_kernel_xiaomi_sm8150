@@ -297,7 +297,14 @@ jobs:
           open(p, 'w').write(s2)
           print("fixed get_anon_bdev")
           PYEOF
-          sed -n '/^int get_anon_bdev/,/^EXPORT_SYMBOL(get_anon_bdev)/p' fs/super.c        
+          sed -n '/^int get_anon_bdev/,/^EXPORT_SYMBOL(get_anon_bdev)/p' fs/super.c 
+      - name: Debug namespace.c
+        working-directory: kernel
+        run: |
+          echo "=== lines 100-160 ==="; sed -n '100,160p' fs/namespace.c
+          echo "=== lines 240-300 ==="; sed -n '240,300p' fs/namespace.c
+          echo "=== lines 3860-3900 ==="; sed -n '3860,3900p' fs/namespace.c
+          echo "=== all susfs/ksu mentions ==="; grep -n -i "susfs\|ksu" fs/namespace.c          
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
         working-directory: kernel
