@@ -1,0 +1,282 @@
+name: Build vayu kernel (BakaSU)
+
+# Manual trigger: Actions tab -> "Build vayu kernel" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      android:
+        description: "Android version to build for"
+        type: choice
+        default: A15
+        options: [A11, A12, A12.1, A13, A14, A15, A16, A17]
+      kernel_name:
+        description: "Name shown in the zip / recovery"
+        type: string
+        default: CustomKernel
+      branch_override:
+        description: "Optional: build this branch instead of the default for the chosen Android version"
+        type: string
+        default: ""
+      toolchain:
+        description: "Compiler: auto = try AOSP clang (10 min cap) then Ubuntu clang-18; apt-clang-18 = skip the AOSP download (fast)"
+        type: choice
+        default: auto
+        options: [auto, aosp, apt-clang-18]
+      clang_version:
+        description: "Optional: AOSP clang version, e.g. r547379 (blank = default for the chosen Android version)"
+        type: string
+        default: ""
+      bakasu_ref:
+        description: "Optional: BakaSU tag/branch/commit to use (blank = latest main)"
+        type: string
+        default: ""
+      disable_lto:
+        description: "Disable LTO/CFI (faster, uses less RAM, differs from the ROM's kernel)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    # NOTE: all variables are prefixed WF_ so they never collide with variables
+    # the kernel Makefile/Kbuild reads from the environment (e.g. DISABLE_LTO,
+    # which Android kernels splice into compiler flags -> "clang: no such file 'true'").
+    env:
+      WF_ANDROID: ${{ inputs.android }}
+      WF_KERNEL_NAME: ${{ inputs.kernel_name }}
+      WF_BRANCH_OVERRIDE: ${{ inputs.branch_override }}
+      WF_CLANG_OVERRIDE: ${{ inputs.clang_version }}
+      WF_DISABLE_LTO: ${{ inputs.disable_lto }}
+      WF_BAKASU_REF: ${{ inputs.bakasu_ref }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+
+      - name: Add swap (headroom for the LTO link)
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 10G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: Resolve target
+        id: t
+        run: |
+          # fragments=1 -> sm8150-perf + config fragments (A14+); fragments=0 -> vayu_user_defconfig (A11-A13)
+          # clang: r498229b (A13) and r547379 (A15) come from the device trees; the others are best guesses.
+          case "$WF_ANDROID" in
+            A11)   B=11.0; F=0; C=r416183b ;;
+            A12)   B=12.0; F=0; C=r437112b ;;
+            A12.1) B=12.1; F=0; C=r450784d ;;
+            A13)   B=13.0; F=0; C=r498229b ;;
+            A14)   B=14.0; F=1; C=r498229b ;;
+            A15)   B=15.0; F=1; C=r547379 ;;
+            A16)   B=16.0; F=1; C=r547379 ;;
+            A17)   B=17.0; F=1; C=r547379 ;;
+            *) echo "unknown target $WF_ANDROID"; exit 1 ;;
+          esac
+          [ -n "$WF_BRANCH_OVERRIDE" ] && B="$WF_BRANCH_OVERRIDE"
+          [ -n "$WF_CLANG_OVERRIDE" ] && C="$WF_CLANG_OVERRIDE"
+          echo "branch=$B"     >> "$GITHUB_OUTPUT"
+          echo "fragments=$F"  >> "$GITHUB_OUTPUT"
+          echo "clang=$C"      >> "$GITHUB_OUTPUT"
+          echo "Target $WF_ANDROID: branch=$B fragments=$F clang=$C lto_disabled=$WF_DISABLE_LTO"
+
+      - name: Checkout kernel source (this repo, chosen branch)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.t.outputs.branch }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Integrate BakaSU (replaces the bundled KernelSU-Next)
+        working-directory: kernel
+        run: |
+          # BakaSU's Kbuild requires a real git clone (it refuses copied files) and the
+          # full history (version code = commit count), so: full clone + symlink.
+          rm -rf drivers/kernelsu KernelSU
+          git clone https://github.com/Baka-SU/BakaSU KernelSU
+          if [ -n "$WF_BAKASU_REF" ]; then git -C KernelSU checkout "$WF_BAKASU_REF"; fi
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s')"
+          ls -l drivers/kernelsu
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils \
+            dwarves git curl rsync device-tree-compiler python3 libncurses-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi clang-18 lld-18 llvm-18 > /dev/null
+          nproc; free -h | head -2
+
+      - name: Get toolchain (AOSP clang, or Ubuntu clang-18)
+        env:
+          WF_CLANG: ${{ steps.t.outputs.clang }}
+          WF_TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          use_aosp=0
+          if [ "$WF_TOOLCHAIN" != "apt-clang-18" ]; then
+            mkdir -p "$HOME/clang"
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${WF_CLANG}.tar.gz"
+            if curl -fL --retry 2 --connect-timeout 30 --max-time 600 -o "$HOME/clang.tgz" "$URL" \
+               && tar -xzf "$HOME/clang.tgz" -C "$HOME/clang" && [ -x "$HOME/clang/bin/clang" ]; then
+              use_aosp=1
+            else
+              rm -rf "$HOME/clang" "$HOME/clang.tgz"
+            fi
+          fi
+          if [ "$use_aosp" = 1 ]; then
+            echo "Using AOSP clang $WF_CLANG"
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+            echo "WF_CLANG_SUFFIX=" >> "$GITHUB_ENV"
+            "$HOME/clang/bin/clang" --version | head -1
+          else
+            if [ "$WF_TOOLCHAIN" = "aosp" ]; then
+              echo "::error::AOSP clang $WF_CLANG could not be downloaded and toolchain=aosp was requested"; exit 1
+            fi
+            echo "::notice::Using Ubuntu clang-18 (AOSP clang $WF_CLANG was not requested or could not be downloaded)"
+            echo "WF_CLANG_SUFFIX=-18" >> "$GITHUB_ENV"
+            clang-18 --version | head -1
+            ld.lld-18 --version
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        env:
+          WF_FRAGMENTS: ${{ steps.t.outputs.fragments }}
+        run: |
+          X="$WF_CLANG_SUFFIX"   # "" for AOSP clang (on PATH), "-18" for Ubuntu's clang-18
+          COMMON="O=out ARCH=arm64 CC=clang$X LD=ld.lld$X AR=llvm-ar$X NM=llvm-nm$X OBJCOPY=llvm-objcopy$X OBJDUMP=llvm-objdump$X STRIP=llvm-strip$X CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+          echo "WF_COMMON=$COMMON" >> "$GITHUB_ENV"
+          if [ "$WF_FRAGMENTS" = "0" ]; then
+            make $COMMON vayu_user_defconfig
+          else
+            make $COMMON vendor/sm8150-perf_defconfig
+            for f in vendor/debugfs.config vendor/xiaomi/sm8150-common.config vendor/xiaomi/vayu.config; do
+              if [ -f "arch/arm64/configs/$f" ]; then
+                printf '\n' >> out/.config; cat "arch/arm64/configs/$f" >> out/.config; printf '\n' >> out/.config
+                echo "merged $f"
+              else
+                echo "::warning::fragment not found, skipped: $f"
+              fi
+            done
+            make $COMMON olddefconfig
+          fi
+          if [ "$WF_DISABLE_LTO" = "true" ]; then
+            for o in LTO_CLANG LTO THINLTO CFI_CLANG_SHADOW CFI_CLANG CFI; do scripts/config --file out/.config -d $o; done
+            scripts/config --file out/.config -e LTO_NONE
+            make $COMMON olddefconfig
+          fi
+          # Match the stock kernel: BBR congestion control (default) and SDCARD_FS
+          scripts/config --file out/.config -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR -d DEFAULT_CUBIC -e SDCARD_FS
+          # BakaSU: manual hook mode, SUSFS off (SUSFS is a separate hook method and needs the
+          # latest susfs kernel side). KALLSYMS_ALL skips BakaSU's static-symbol export checks.
+          scripts/config --file out/.config -e KALLSYMS -e KALLSYMS_ALL -e KSU -e KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -d KSU_SUSFS
+          make $COMMON olddefconfig
+          grep -E 'MACH_XIAOMI_VAYU|CONFIG_LTO|CONFIG_CFI|SHADOW_CALL|TCP_CONG_BBR|DEFAULT_TCP_CONG|SDCARD_FS|KALLSYMS_ALL|CONFIG_KSU' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config && grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config \
+            || { echo "::error::BakaSU manual-hook config was not applied"; exit 1; }
+
+      - name: Build (Image, dtbs, dtbo.img)
+        working-directory: kernel
+        run: |
+          export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
+          # Make sure none of the workflow's own variables are visible to the kernel build.
+          # (DISABLE_LTO in particular is read by Android kernel Makefiles.)
+          unset DISABLE_LTO ANDROID KERNEL_NAME BRANCH_OVERRIDE CLANG_OVERRIDE CLANG TOOLCHAIN FRAGMENTS COMMON
+          JOBS=$(nproc)
+          # Resource monitor: prints memory/disk/load and the last build line every 2 min, so if the
+          # runner is killed, the last lines of this step log show what the machine was doing.
+          (
+            while sleep 120; do
+              echo "[monitor $(date +%T)] $(free -m | awk 'NR==2{print "mem used/total MB: "$3"/"$2}') $(free -m | awk 'NR==3{print "swap used MB: "$3}') | $(df -h / | awk 'NR==2{print "disk avail: "$4}') | load: $(cut -d' ' -f1-3 /proc/loadavg)"
+              echo "[monitor] last build line: $(tail -n 1 "$GITHUB_WORKSPACE/build.log" 2>/dev/null | cut -c1-120)"
+            done
+          ) &
+          MON=$!
+          trap 'kill $MON 2>/dev/null || true' EXIT
+          if ! make -j"$JOBS" $WF_COMMON Image dtbs > "$GITHUB_WORKSPACE/build.log" 2>&1; then
+            echo "---- first errors ----"; grep -m30 -E 'error:|Error |\*\*\*|You lost|incompatible hook' "$GITHUB_WORKSPACE/build.log" || true
+            echo "---- last 60 lines ----"; tail -60 "$GITHUB_WORKSPACE/build.log"
+            exit 1
+          fi
+          make -j"$JOBS" $WF_COMMON dtbo.img > "$GITHUB_WORKSPACE/build_dtbo.log" 2>&1 || echo "::warning::dtbo.img was not built; the zip will keep the current dtbo"
+          ls -lh out/arch/arm64/boot/
+
+      - name: Package AnyKernel3 zip
+        run: |
+          BOOT="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          cd AnyKernel3
+          cp "$BOOT/Image" Image
+          find "$BOOT/dts" -name '*.dtb' | sort | xargs cat > dtb
+          [ -s dtb ] || { echo "no dtb produced"; exit 1; }
+          echo "dtb files: $(find "$BOOT/dts" -name '*.dtb' | wc -l)"
+          [ -f "$BOOT/dtbo.img" ] && cp "$BOOT/dtbo.img" dtbo.img || true
+          cat > anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=@KSTR@
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=vayu
+          device.name2=bhima
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i "s|@KSTR@|${WF_KERNEL_NAME} for vayu (${WF_ANDROID})|" anykernel.sh
+          ZIP="${WF_KERNEL_NAME}-vayu-${WF_ANDROID}-$(date +%Y%m%d-%H%M).zip"
+          rm -rf .git .github
+          zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x README.md > /dev/null
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/$ZIP"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build.log
+            build_dtbo.log
+          if-no-files-found: ignore
+          retention-days: 7
