@@ -1,0 +1,475 @@
+name: Build vayu kernel (Infinity Kernel, BakaSU + SUSFS)
+
+# Manual trigger: Actions tab -> "Build vayu kernel" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      android:
+        description: "Android version to build for"
+        type: choice
+        default: A15
+        options: [A11, A12, A12.1, A13, A14, A15, A16, A17]
+      kernel_name:
+        description: "Name shown in the zip / recovery"
+        type: string
+        default: "Infinity Kernel"
+      kernel_string:
+        description: "Suffix of the kernel version shown in Settings/uname -r (e.g. 4.14.356-InfinityKernel). Letters, digits, . _ - only"
+        type: string
+        default: "-InfinityKernel"
+      branch_override:
+        description: "Optional: build this branch instead of the default for the chosen Android version"
+        type: string
+        default: ""
+      toolchain:
+        description: "Compiler: auto = try AOSP clang (10 min cap) then Ubuntu clang-18; apt-clang-18 = skip the AOSP download (fast)"
+        type: choice
+        default: auto
+        options: [auto, aosp, apt-clang-18]
+      clang_version:
+        description: "Optional: AOSP clang version, e.g. r547379 (blank = default for the chosen Android version)"
+        type: string
+        default: ""
+      bakasu_ref:
+        description: "Optional: BakaSU tag/branch/commit to use (blank = latest main)"
+        type: string
+        default: ""
+      susfs:
+        description: "Enable SUSFS (v2.4.0 for 4.14 via NonGKI backport + BakaSU SUSFS inline hook). Off = BakaSU manual hook, no SUSFS"
+        type: boolean
+        default: true
+      disable_lto:
+        description: "Disable LTO/CFI (faster, uses less RAM, differs from the ROM's kernel)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    # NOTE: all variables are prefixed WF_ so they never collide with variables
+    # the kernel Makefile/Kbuild reads from the environment (e.g. DISABLE_LTO,
+    # which Android kernels splice into compiler flags -> "clang: no such file 'true'").
+    env:
+      WF_ANDROID: ${{ inputs.android }}
+      WF_KERNEL_NAME: ${{ inputs.kernel_name }}
+      WF_BRANCH_OVERRIDE: ${{ inputs.branch_override }}
+      WF_CLANG_OVERRIDE: ${{ inputs.clang_version }}
+      WF_DISABLE_LTO: ${{ inputs.disable_lto }}
+      WF_BAKASU_REF: ${{ inputs.bakasu_ref }}
+      WF_SUSFS: ${{ inputs.susfs }}
+      WF_LOCALVERSION: ${{ inputs.kernel_string }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+
+      - name: Add swap (headroom for the LTO link)
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 10G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: Resolve target
+        id: t
+        run: |
+          # fragments=1 -> sm8150-perf + config fragments (A14+); fragments=0 -> vayu_user_defconfig (A11-A13)
+          # clang: r498229b (A13) and r547379 (A15) come from the device trees; the others are best guesses.
+          case "$WF_ANDROID" in
+            A11)   B=11.0; F=0; C=r416183b ;;
+            A12)   B=12.0; F=0; C=r437112b ;;
+            A12.1) B=12.1; F=0; C=r450784d ;;
+            A13)   B=13.0; F=0; C=r498229b ;;
+            A14)   B=14.0; F=1; C=r498229b ;;
+            A15)   B=15.0; F=1; C=r547379 ;;
+            A16)   B=16.0; F=1; C=r547379 ;;
+            A17)   B=17.0; F=1; C=r547379 ;;
+            *) echo "unknown target $WF_ANDROID"; exit 1 ;;
+          esac
+          [ -n "$WF_BRANCH_OVERRIDE" ] && B="$WF_BRANCH_OVERRIDE"
+          [ -n "$WF_CLANG_OVERRIDE" ] && C="$WF_CLANG_OVERRIDE"
+          echo "branch=$B"     >> "$GITHUB_OUTPUT"
+          echo "fragments=$F"  >> "$GITHUB_OUTPUT"
+          echo "clang=$C"      >> "$GITHUB_OUTPUT"
+          echo "Target $WF_ANDROID: branch=$B fragments=$F clang=$C lto_disabled=$WF_DISABLE_LTO"
+
+      - name: Checkout kernel source (this repo, chosen branch)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.t.outputs.branch }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Prepare SUSFS (replace old SUSFS/KernelSU hooks with SUSFS v2.4.0 + BakaSU inline hooks)
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        env:
+          NONGKI_COMMIT: 3bffd48aac83d280856740ca07f0cf972f78d12d
+        run: |
+          # BakaSU's SUSFS mode needs the latest SUSFS kernel side and the SUSFS inline hooks.
+          # Recipe for non-GKI 4.14 (same as other BakaSU+SUSFS 4.14 kernels): NonGKI_Kernel_Build_2nd
+          # (JackA1ltman) = simonpunk's SUSFS core patch backported to 4.14 + inline hook script.
+          # This tree already has an older SUSFS and KernelSU-Next hooks in the same places, so they
+          # are stripped first; otherwise the new patch rejects and the hook script skips those files.
+          cat > "$RUNNER_TEMP/strip_ksu_susfs.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Remove KernelSU / SUSFS hooks from a kernel source tree so a fresh SUSFS patch + BakaSU hooks apply cleanly.
+
+          Removes every preprocessor block whose opening condition mentions CONFIG_KSU (this also covers
+          CONFIG_KSU_SUSFS*), keeping the original-code side of #else. Also deletes the old SUSFS files and
+          the old KernelSU directories. Usage: strip_ksu_susfs.py <kernel-root>
+          """
+          import os, re, sys
+
+          root = sys.argv[1]
+          OPEN = re.compile(r'^\s*#\s*(if|ifdef|ifndef)\b(.*)$')
+          ELSE = re.compile(r'^\s*#\s*else\b')
+          ELIF = re.compile(r'^\s*#\s*elif\b')
+          ENDIF = re.compile(r'^\s*#\s*endif\b')
+          KSU = re.compile(r'CONFIG_KSU')
+
+          def polarity(kind, cond):
+              """True  = KSU-enabled side is the #if body (drop body, keep #else)
+                 False = KSU-enabled side is the #else body (keep body, drop #else)"""
+              if kind == 'ifndef':
+                  return False
+              if kind == 'if' and re.fullmatch(r'\s*!\s*defined\s*\(?\s*CONFIG_KSU\w*\s*\)?\s*', cond):
+                  return False
+              return True
+
+          def process(lines, path):
+              out, stack, changed = [], [], False
+              # stack entries: dict(ksu=bool, positive=bool, in_else=bool)
+              for ln in lines:
+                  m = OPEN.match(ln)
+                  if m:
+                      kind, cond = m.group(1), m.group(2)
+                      if KSU.search(cond):
+                          stack.append(dict(ksu=True, pos=polarity(kind, cond), in_else=False))
+                          changed = True
+                          continue
+                      stack.append(dict(ksu=False))
+                      if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack[:-1]):
+                          continue
+                      out.append(ln); continue
+                  top = stack[-1] if stack else None
+                  if top is not None and top['ksu']:
+                      if ELIF.match(ln):
+                          raise SystemExit(f"{path}: #elif inside a CONFIG_KSU block - handle by hand: {ln.strip()}")
+                      if ELSE.match(ln):
+                          top['in_else'] = True
+                          continue
+                      if ENDIF.match(ln):
+                          stack.pop(); continue
+                  elif ENDIF.match(ln) and stack:
+                      stack.pop()
+                      if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack):
+                          continue
+                      out.append(ln); continue
+                  # ordinary line: drop if inside a removed side of any enclosing KSU block
+                  if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack):
+                      continue
+                  out.append(ln)
+              if stack:
+                  raise SystemExit(f"{path}: unbalanced preprocessor blocks")
+              return out, changed
+
+          for rel in ('drivers/kernelsu', 'KernelSU'):
+              os.system("rm -rf '%s'" % os.path.join(root, rel))
+
+          touched = []
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp or dp.startswith(os.path.join(root, 'out')):
+                  continue
+              for f in fn:
+                  if not f.endswith(('.c', '.h', '.S')):
+                      continue
+                  p = os.path.join(dp, f)
+                  try:
+                      txt = open(p, encoding='utf-8', errors='surrogateescape').read()
+                  except OSError:
+                      continue
+                  if 'CONFIG_KSU' not in txt:
+                      continue
+                  lines = txt.splitlines(keepends=True)
+                  new, changed = process(lines, p)
+                  if changed:
+                      open(p, 'w', encoding='utf-8', errors='surrogateescape').write(''.join(new))
+                      touched.append(os.path.relpath(p, root))
+          print("stripped CONFIG_KSU blocks in %d files" % len(touched))
+          for t in sorted(touched): print("  " + t)
+
+          # Old SUSFS files / KernelSU trees
+          for rel in ('fs/susfs.c', 'include/linux/susfs.h', 'include/linux/susfs_def.h', 'drivers/kernelsu', 'KernelSU',
+                      'fs/notify/susfs_fsnotify_compat.c'):
+              p = os.path.join(root, rel)
+              if os.path.isdir(p) or os.path.islink(p):
+                  os.system("rm -rf '%s'" % p)
+              elif os.path.exists(p):
+                  os.remove(p)
+          # Old Makefile / Kconfig hooks (single lines, not preprocessor blocks)
+          for rel, pat in (('fs/Makefile', r'susfs'), ('drivers/Makefile', r'kernelsu'), ('drivers/Kconfig', r'kernelsu')):
+              p = os.path.join(root, rel)
+              if os.path.exists(p):
+                  l = open(p).read().splitlines(keepends=True)
+                  n = [x for x in l if not re.search(pat, x)]
+                  if len(n) != len(l):
+                      open(p, 'w').writelines(n); print("cleaned", rel, "(%d lines)" % (len(l) - len(n)))
+          PYEOF
+          python3 "$RUNNER_TEMP/strip_ksu_susfs.py" .
+          # stripping a hook can swallow the blank line the patch uses as context (fs/readdir.c)
+          python3 - <<'PYEOF'
+          p = 'fs/readdir.c'
+          s = open(p).read()
+          a = "\t\treturn -EBADF;\n\terror = iterate_dir(f.file, &buf.ctx);"
+          open(p, 'w').write(s.replace(a, "\t\treturn -EBADF;\n\n\terror = iterate_dir(f.file, &buf.ctx);"))
+          PYEOF
+          mkdir -p "$RUNNER_TEMP/nongki"
+          curl -fsSL "https://codeload.github.com/JackA1ltman/NonGKI_Kernel_Build_2nd/tar.gz/$NONGKI_COMMIT" \
+            | tar -xz -C "$RUNNER_TEMP/nongki" --strip-components=1
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$RUNNER_TEMP/nongki/Patches/Patch/susfs_patch_to_4.14.patch" || true
+          if [ -n "$(find . -name '*.rej')" ]; then
+            echo "::error::SUSFS core patch has rejected hunks:"; find . -name '*.rej'; exit 1
+          fi
+          bash "$RUNNER_TEMP/nongki/Patches/susfs_inline_hook_patches.sh"
+          echo "SUSFS in tree: $(grep -m1 'define SUSFS_VERSION' include/linux/susfs.h)"
+
+      - name: Integrate BakaSU (replaces the bundled KernelSU-Next)
+        working-directory: kernel
+        run: |
+          # BakaSU's Kbuild requires a real git clone (it refuses copied files) and the
+          # full history (version code = commit count), so: full clone + symlink.
+          rm -rf drivers/kernelsu KernelSU
+          git clone https://github.com/Baka-SU/BakaSU KernelSU
+          if [ -n "$WF_BAKASU_REF" ]; then git -C KernelSU checkout "$WF_BAKASU_REF"; fi
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s')"
+          ls -l drivers/kernelsu
+
+      - name: Check SUSFS kernel side (BakaSU requirements)
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        run: |
+          # BakaSU's SUSFS mode ("SUSFS Inline Hook") needs the LATEST simonpunk SUSFS kernel side:
+          # it greps for these hooks at compile time and fails with "You lost <hook> hook".
+          # Checking here makes the run fail in seconds instead of after the dependency install.
+          for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h; do
+            [ -f "$f" ] || { echo "::error::$f not found - this branch has no SUSFS kernel patches."; exit 1; }
+          done
+          grep -m1 SUSFS_VERSION include/linux/susfs.h
+          miss=0
+          for h in "ksu_handle_setresuid kernel/sys.c" "ksu_handle_execveat fs/exec.c" "ksu_handle_faccessat fs/open.c" \
+                   "ksu_handle_sys_read fs/read_write.c" "ksu_handle_stat fs/stat.c" "ksu_handle_vfs_fstat fs/stat.c" \
+                   "ksu_handle_sys_reboot kernel/reboot.c" "ksu_handle_input_handle_event drivers/input/input.c"; do
+            set -- $h
+            if grep -q "$1" "$2"; then echo "hook ok:      $1 ($2)"; else echo "::error::missing SUSFS inline hook $1 in $2"; miss=1; fi
+          done
+          # susfs_* functions BakaSU calls that this kernel's susfs files do not provide
+          grep -rhoE '\bsusfs_[a-z_0-9]+' KernelSU/kernel --include=*.c --include=*.h | sort -u > /tmp/bk.txt
+          grep -rhoE '\bsusfs_[a-z_0-9]+' include/linux/susfs.h include/linux/susfs_def.h fs/susfs.c | sort -u > /tmp/k.txt
+          comm -23 /tmp/bk.txt /tmp/k.txt > /tmp/missing.txt
+          if [ -s /tmp/missing.txt ]; then
+            echo "::warning::BakaSU uses SUSFS functions this kernel's SUSFS does not have (kernel side is older than BakaSU expects): $(tr '\n' ' ' < /tmp/missing.txt)"
+          fi
+          if [ "$miss" = 1 ]; then
+            echo "::error::The kernel's SUSFS patches are not in the form BakaSU's SUSFS mode requires. Update the kernel-side SUSFS patch (gitlab.com/simonpunk/susfs4ksu) or run with the susfs option off."
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils \
+            dwarves git curl rsync device-tree-compiler python3 libncurses-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi clang-18 lld-18 llvm-18 > /dev/null
+          nproc; free -h | head -2
+
+      - name: Get toolchain (AOSP clang, or Ubuntu clang-18)
+        env:
+          WF_CLANG: ${{ steps.t.outputs.clang }}
+          WF_TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          use_aosp=0
+          if [ "$WF_TOOLCHAIN" != "apt-clang-18" ]; then
+            mkdir -p "$HOME/clang"
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${WF_CLANG}.tar.gz"
+            if curl -fL --retry 2 --connect-timeout 30 --max-time 600 -o "$HOME/clang.tgz" "$URL" \
+               && tar -xzf "$HOME/clang.tgz" -C "$HOME/clang" && [ -x "$HOME/clang/bin/clang" ]; then
+              use_aosp=1
+            else
+              rm -rf "$HOME/clang" "$HOME/clang.tgz"
+            fi
+          fi
+          if [ "$use_aosp" = 1 ]; then
+            echo "Using AOSP clang $WF_CLANG"
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+            echo "WF_CLANG_SUFFIX=" >> "$GITHUB_ENV"
+            "$HOME/clang/bin/clang" --version | head -1
+          else
+            if [ "$WF_TOOLCHAIN" = "aosp" ]; then
+              echo "::error::AOSP clang $WF_CLANG could not be downloaded and toolchain=aosp was requested"; exit 1
+            fi
+            echo "::notice::Using Ubuntu clang-18 (AOSP clang $WF_CLANG was not requested or could not be downloaded)"
+            echo "WF_CLANG_SUFFIX=-18" >> "$GITHUB_ENV"
+            clang-18 --version | head -1
+            ld.lld-18 --version
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        env:
+          WF_FRAGMENTS: ${{ steps.t.outputs.fragments }}
+        run: |
+          X="$WF_CLANG_SUFFIX"   # "" for AOSP clang (on PATH), "-18" for Ubuntu's clang-18
+          COMMON="O=out ARCH=arm64 CC=clang$X LD=ld.lld$X AR=llvm-ar$X NM=llvm-nm$X OBJCOPY=llvm-objcopy$X OBJDUMP=llvm-objdump$X STRIP=llvm-strip$X CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+          echo "WF_COMMON=$COMMON" >> "$GITHUB_ENV"
+          if [ "$WF_FRAGMENTS" = "0" ]; then
+            make $COMMON vayu_user_defconfig
+          else
+            make $COMMON vendor/sm8150-perf_defconfig
+            for f in vendor/debugfs.config vendor/xiaomi/sm8150-common.config vendor/xiaomi/vayu.config; do
+              if [ -f "arch/arm64/configs/$f" ]; then
+                printf '\n' >> out/.config; cat "arch/arm64/configs/$f" >> out/.config; printf '\n' >> out/.config
+                echo "merged $f"
+              else
+                echo "::warning::fragment not found, skipped: $f"
+              fi
+            done
+            make $COMMON olddefconfig
+          fi
+          if [ "$WF_DISABLE_LTO" = "true" ]; then
+            for o in LTO_CLANG LTO THINLTO CFI_CLANG_SHADOW CFI_CLANG CFI; do scripts/config --file out/.config -d $o; done
+            scripts/config --file out/.config -e LTO_NONE
+            make $COMMON olddefconfig
+          fi
+          # Kernel version string: 4.14.356<LOCALVERSION>. Drop the "-perf" from the defconfig and the
+          # automatic "-g<hash>[-dirty]" suffix.
+          LV=$(printf '%s' "$WF_LOCALVERSION" | tr -c 'A-Za-z0-9._-' '-')
+          scripts/config --file out/.config --set-str LOCALVERSION "$LV" -d LOCALVERSION_AUTO
+          # Match the stock kernel: BBR congestion control (default) and SDCARD_FS
+          scripts/config --file out/.config -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e DEFAULT_BBR -d DEFAULT_CUBIC -e SDCARD_FS
+          # BakaSU hook mode. KALLSYMS_ALL skips BakaSU's static-symbol export checks.
+          scripts/config --file out/.config -e KALLSYMS -e KALLSYMS_ALL -e KSU
+          if [ "$WF_SUSFS" = "true" ]; then
+            # SUSFS inline hook (a separate choice in BakaSU's Kconfig; replaces manual hook) + features
+            scripts/config --file out/.config -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
+              -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_ENABLE_LOG -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -e KSU_SUSFS_PRIORITY_UID_FILTER
+          else
+            scripts/config --file out/.config -e KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -d KSU_SUSFS
+          fi
+          make $COMMON olddefconfig
+          grep -E 'CONFIG_LOCALVERSION|MACH_XIAOMI_VAYU|CONFIG_LTO|CONFIG_CFI|SHADOW_CALL|TCP_CONG_BBR|DEFAULT_TCP_CONG|SDCARD_FS|KALLSYMS_ALL|CONFIG_KSU' out/.config || true
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU was not applied"; exit 1; }
+          if [ "$WF_SUSFS" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::SUSFS config was not applied"; exit 1; }
+          else
+            grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config || { echo "::error::BakaSU manual-hook config was not applied"; exit 1; }
+          fi
+
+      - name: Build (Image, dtbs, dtbo.img)
+        working-directory: kernel
+        run: |
+          export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
+          # An (empty) .scmversion stops the build from appending -g<hash>-dirty to the version.
+          : > .scmversion
+          # Make sure none of the workflow's own variables are visible to the kernel build.
+          # (DISABLE_LTO in particular is read by Android kernel Makefiles.)
+          unset DISABLE_LTO SUSFS ANDROID KERNEL_NAME BRANCH_OVERRIDE CLANG_OVERRIDE CLANG TOOLCHAIN FRAGMENTS COMMON
+          JOBS=$(nproc)
+          # Resource monitor: prints memory/disk/load and the last build line every 2 min, so if the
+          # runner is killed, the last lines of this step log show what the machine was doing.
+          (
+            while sleep 120; do
+              echo "[monitor $(date +%T)] $(free -m | awk 'NR==2{print "mem used/total MB: "$3"/"$2}') $(free -m | awk 'NR==3{print "swap used MB: "$3}') | $(df -h / | awk 'NR==2{print "disk avail: "$4}') | load: $(cut -d' ' -f1-3 /proc/loadavg)"
+              echo "[monitor] last build line: $(tail -n 1 "$GITHUB_WORKSPACE/build.log" 2>/dev/null | cut -c1-120)"
+            done
+          ) &
+          MON=$!
+          trap 'kill $MON 2>/dev/null || true' EXIT
+          if ! make -j"$JOBS" $WF_COMMON Image dtbs > "$GITHUB_WORKSPACE/build.log" 2>&1; then
+            echo "---- first errors ----"; grep -m30 -E 'error:|Error |\*\*\*|You lost|incompatible hook' "$GITHUB_WORKSPACE/build.log" || true
+            echo "---- last 60 lines ----"; tail -60 "$GITHUB_WORKSPACE/build.log"
+            exit 1
+          fi
+          make -j"$JOBS" $WF_COMMON dtbo.img > "$GITHUB_WORKSPACE/build_dtbo.log" 2>&1 || echo "::warning::dtbo.img was not built; the zip will keep the current dtbo"
+          ls -lh out/arch/arm64/boot/
+
+      - name: Package AnyKernel3 zip
+        run: |
+          BOOT="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          cd AnyKernel3
+          cp "$BOOT/Image" Image
+          find "$BOOT/dts" -name '*.dtb' | sort | xargs cat > dtb
+          [ -s dtb ] || { echo "no dtb produced"; exit 1; }
+          echo "dtb files: $(find "$BOOT/dts" -name '*.dtb' | wc -l)"
+          [ -f "$BOOT/dtbo.img" ] && cp "$BOOT/dtbo.img" dtbo.img || true
+          cat > anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=@KSTR@
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=vayu
+          device.name2=bhima
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i "s|@KSTR@|${WF_KERNEL_NAME} for vayu (${WF_ANDROID})|" anykernel.sh
+          SAFE_NAME=$(printf '%s' "$WF_KERNEL_NAME" | tr -c 'A-Za-z0-9._-' '-')
+          ZIP="${SAFE_NAME}-vayu-${WF_ANDROID}-$(date +%Y%m%d-%H%M).zip"
+          rm -rf .git .github
+          zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x README.md > /dev/null
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/$ZIP"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build.log
+            build_dtbo.log
+          if-no-files-found: ignore
+          retention-days: 7
