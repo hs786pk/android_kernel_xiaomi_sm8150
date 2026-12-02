@@ -393,7 +393,37 @@ jobs:
         run: |
           echo "=== lines 790-880 ==="; sed -n '790,880p' fs/proc/task_mmu.c
           echo "=== susfs/ksu mentions ==="; grep -n -i "susfs\|ksu" fs/proc/task_mmu.c
-          echo "=== functions with rollup_mode ==="; grep -n "rollup_mode\|__show_smap\|smap_gather_stats\|show_smap" fs/proc/task_mmu.c          
+          echo "=== functions with rollup_mode ==="; grep -n "rollup_mode\|__show_smap\|smap_gather_stats\|show_smap" fs/proc/task_mmu.c    
+      - name: Fix task_mmu.c smap_gather_stats hook
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/proc/task_mmu.c'
+          s = open(p).read()
+
+          # 1. replace the hook that uses variables from another function
+          pat = r'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\) \{\n\t\tif \(!rollup_mode\).*?\t\tgoto skip_sus_map_walk;\n\t\}\n#endif\n'
+          new = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                 "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                 "\t\treturn;\n"
+                 "#endif\n")
+          s, n = re.subn(pat, lambda m: new, s, count=1, flags=re.S)
+          if n != 1:
+              raise SystemExit("task_mmu.c: smap_gather_stats hook not found - fix not applied")
+
+          # 2. remove the now-unused skip label
+          s, n2 = re.subn(r'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif\n', '', s, count=1)
+          if n2 != 1:
+              raise SystemExit("task_mmu.c: skip_sus_map_walk label not found")
+
+          open(p, 'w').write(s)
+          print("fixed task_mmu.c")
+          PYEOF
+          sed -n '/^static void smap_gather_stats/,/^}/p' fs/proc/task_mmu.c | head -30
+          echo "=== any leftover skip label / rollup_mode misuse ==="
+          grep -n "skip_sus_map_walk" fs/proc/task_mmu.c || echo "none"          
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
         working-directory: kernel
