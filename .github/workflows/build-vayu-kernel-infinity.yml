@@ -304,7 +304,90 @@ jobs:
           echo "=== lines 100-160 ==="; sed -n '100,160p' fs/namespace.c
           echo "=== lines 240-300 ==="; sed -n '240,300p' fs/namespace.c
           echo "=== lines 3860-3900 ==="; sed -n '3860,3900p' fs/namespace.c
-          echo "=== all susfs/ksu mentions ==="; grep -n -i "susfs\|ksu" fs/namespace.c          
+          echo "=== all susfs/ksu mentions ==="; grep -n -i "susfs\|ksu" fs/namespace.c   
+      - name: Fix namespace.c for 4.14 IDA API
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/namespace.c'
+          s = open(p).read()
+
+          def fix(pat, repl, s, name, required=True):
+              s2, n = re.subn(pat, lambda m: repl(m) if callable(repl) else repl, s, count=1, flags=re.S)
+              if n != 1:
+                  if required:
+                      raise SystemExit("namespace.c fix NOT applied: " + name)
+                  print("skipped (not found):", name)
+                  return s
+              print("fixed:", name)
+              return s2
+
+          # 1. mnt_alloc_group_id: remove the misplaced hook, use the new IDA API
+          new_alloc = "\n".join([
+          "static int mnt_alloc_group_id(struct mount *mnt)",
+          "{",
+          "\tint res;",
+          "",
+          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "\tif (susfs_is_current_ksu_domain()) {",
+          "\t\tres = ida_alloc_min(&mnt_group_ida, DEFAULT_KSU_MNT_GROUP_ID, GFP_KERNEL);",
+          "\t\tif (res < 0)",
+          "\t\t\treturn res;",
+          "\t\tmnt->mnt_group_id = res;",
+          "\t\treturn 0;",
+          "\t}",
+          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "",
+          "\tres = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);",
+          "\tif (res < 0)",
+          "\t\treturn res;",
+          "\tmnt->mnt_group_id = res;",
+          "\treturn 0;",
+          "}",
+          ""])
+          s = fix(r'static int mnt_alloc_group_id\(struct mount \*mnt\)\n\{.*?\n\}\n', new_alloc, s, "mnt_alloc_group_id")
+
+          # 2. mnt_release_group_id: that is where the UNSHARED_MNT check belongs
+          new_rel = "\n".join([
+          "void mnt_release_group_id(struct mount *mnt)",
+          "{",
+          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "\tif (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT))",
+          "\t\treturn;",
+          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          ""])
+          s = fix(r'void mnt_release_group_id\(struct mount \*mnt\)\n\{\n', new_rel, s, "mnt_release_group_id")
+
+          # 3. old-API leftover block that landed inside a comment (harmless, but remove it)
+          s = fix(r'#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tif \(susfs_is_current_ksu_domain\(\)\) \{\n\t\tdo \{.*?#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n',
+                  '', s, "stray old-API block", required=False)
+
+          # 4. susfs_mnt_alloc_ksu_id: no mnt_id_lock / ida_get_new_above in this tree
+          new_id = "\n".join([
+          "static int susfs_mnt_alloc_ksu_id(struct mount *mnt)",
+          "{",
+          "\tint res = ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL);",
+          "",
+          "\tif (res < 0)",
+          "\t\treturn res;",
+          "\tmnt->mnt_id = res;",
+          "\treturn 0;",
+          "}",
+          ""])
+          s = fix(r'static int susfs_mnt_alloc_ksu_id\(struct mount \*mnt\)\n\{.*?\n\}\n', new_id, s, "susfs_mnt_alloc_ksu_id")
+
+          # 5. move the closing "};" of mntns_operations above the SUSFS functions
+          s = fix(r'(\.owner\s*=\s*mntns_owner,\n)(.*?#endif // #ifdef CONFIG_KSU_SUSFS\n)\s*\};\n',
+                  lambda m: m.group(1) + "};\n\n" + m.group(2), s, "mntns_operations")
+
+          open(p, 'w').write(s)
+          PYEOF
+          echo "=== leftover old IDA API in fs/ ==="
+          grep -rn "ida_pre_get\|ida_get_new_above\|ida_remove\|mnt_id_lock\|unnamed_dev_lock" fs/*.c || true
+          echo "=== fixed functions ==="
+          sed -n '/^static int mnt_alloc_group_id/,/^void mnt_release_group_id/p' fs/namespace.c          
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
         working-directory: kernel
