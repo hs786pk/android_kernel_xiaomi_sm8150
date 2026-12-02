@@ -35,12 +35,15 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # NOTE: all variables are prefixed WF_ so they never collide with variables
+    # the kernel Makefile/Kbuild reads from the environment (e.g. DISABLE_LTO,
+    # which Android kernels splice into compiler flags -> "clang: no such file 'true'").
     env:
-      ANDROID: ${{ inputs.android }}
-      KERNEL_NAME: ${{ inputs.kernel_name }}
-      BRANCH_OVERRIDE: ${{ inputs.branch_override }}
-      CLANG_OVERRIDE: ${{ inputs.clang_version }}
-      DISABLE_LTO: ${{ inputs.disable_lto }}
+      WF_ANDROID: ${{ inputs.android }}
+      WF_KERNEL_NAME: ${{ inputs.kernel_name }}
+      WF_BRANCH_OVERRIDE: ${{ inputs.branch_override }}
+      WF_CLANG_OVERRIDE: ${{ inputs.clang_version }}
+      WF_DISABLE_LTO: ${{ inputs.disable_lto }}
     steps:
       - name: Free disk space
         run: |
@@ -62,7 +65,7 @@ jobs:
         run: |
           # fragments=1 -> sm8150-perf + config fragments (A14+); fragments=0 -> vayu_user_defconfig (A11-A13)
           # clang: r498229b (A13) and r547379 (A15) come from the device trees; the others are best guesses.
-          case "$ANDROID" in
+          case "$WF_ANDROID" in
             A11)   B=11.0; F=0; C=r416183b ;;
             A12)   B=12.0; F=0; C=r437112b ;;
             A12.1) B=12.1; F=0; C=r450784d ;;
@@ -71,14 +74,14 @@ jobs:
             A15)   B=15.0; F=1; C=r547379 ;;
             A16)   B=16.0; F=1; C=r547379 ;;
             A17)   B=17.0; F=1; C=r547379 ;;
-            *) echo "unknown target $ANDROID"; exit 1 ;;
+            *) echo "unknown target $WF_ANDROID"; exit 1 ;;
           esac
-          [ -n "$BRANCH_OVERRIDE" ] && B="$BRANCH_OVERRIDE"
-          [ -n "$CLANG_OVERRIDE" ] && C="$CLANG_OVERRIDE"
+          [ -n "$WF_BRANCH_OVERRIDE" ] && B="$WF_BRANCH_OVERRIDE"
+          [ -n "$WF_CLANG_OVERRIDE" ] && C="$WF_CLANG_OVERRIDE"
           echo "branch=$B"     >> "$GITHUB_OUTPUT"
           echo "fragments=$F"  >> "$GITHUB_OUTPUT"
           echo "clang=$C"      >> "$GITHUB_OUTPUT"
-          echo "Target $ANDROID: branch=$B fragments=$F clang=$C lto_disabled=$DISABLE_LTO"
+          echo "Target $WF_ANDROID: branch=$B fragments=$F clang=$C lto_disabled=$WF_DISABLE_LTO"
 
       - name: Checkout kernel source (this repo, chosen branch)
         uses: actions/checkout@v4
@@ -98,13 +101,13 @@ jobs:
 
       - name: Get toolchain (AOSP clang, or Ubuntu clang-18)
         env:
-          CLANG: ${{ steps.t.outputs.clang }}
-          TOOLCHAIN: ${{ inputs.toolchain }}
+          WF_CLANG: ${{ steps.t.outputs.clang }}
+          WF_TOOLCHAIN: ${{ inputs.toolchain }}
         run: |
           use_aosp=0
-          if [ "$TOOLCHAIN" != "apt-clang-18" ]; then
+          if [ "$WF_TOOLCHAIN" != "apt-clang-18" ]; then
             mkdir -p "$HOME/clang"
-            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG}.tar.gz"
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${WF_CLANG}.tar.gz"
             if curl -fL --retry 2 --connect-timeout 30 --max-time 600 -o "$HOME/clang.tgz" "$URL" \
                && tar -xzf "$HOME/clang.tgz" -C "$HOME/clang" && [ -x "$HOME/clang/bin/clang" ]; then
               use_aosp=1
@@ -113,16 +116,16 @@ jobs:
             fi
           fi
           if [ "$use_aosp" = 1 ]; then
-            echo "Using AOSP clang $CLANG"
+            echo "Using AOSP clang $WF_CLANG"
             echo "$HOME/clang/bin" >> "$GITHUB_PATH"
-            echo "CLANG_SUFFIX=" >> "$GITHUB_ENV"
+            echo "WF_CLANG_SUFFIX=" >> "$GITHUB_ENV"
             "$HOME/clang/bin/clang" --version | head -1
           else
-            if [ "$TOOLCHAIN" = "aosp" ]; then
-              echo "::error::AOSP clang $CLANG could not be downloaded and toolchain=aosp was requested"; exit 1
+            if [ "$WF_TOOLCHAIN" = "aosp" ]; then
+              echo "::error::AOSP clang $WF_CLANG could not be downloaded and toolchain=aosp was requested"; exit 1
             fi
-            echo "::notice::Using Ubuntu clang-18 (AOSP clang $CLANG was not requested or could not be downloaded)"
-            echo "CLANG_SUFFIX=-18" >> "$GITHUB_ENV"
+            echo "::notice::Using Ubuntu clang-18 (AOSP clang $WF_CLANG was not requested or could not be downloaded)"
+            echo "WF_CLANG_SUFFIX=-18" >> "$GITHUB_ENV"
             clang-18 --version | head -1
             ld.lld-18 --version
           fi
@@ -130,12 +133,12 @@ jobs:
       - name: Configure kernel
         working-directory: kernel
         env:
-          FRAGMENTS: ${{ steps.t.outputs.fragments }}
+          WF_FRAGMENTS: ${{ steps.t.outputs.fragments }}
         run: |
-          X="$CLANG_SUFFIX"   # "" for AOSP clang (on PATH), "-18" for Ubuntu's clang-18
+          X="$WF_CLANG_SUFFIX"   # "" for AOSP clang (on PATH), "-18" for Ubuntu's clang-18
           COMMON="O=out ARCH=arm64 CC=clang$X LD=ld.lld$X AR=llvm-ar$X NM=llvm-nm$X OBJCOPY=llvm-objcopy$X OBJDUMP=llvm-objdump$X STRIP=llvm-strip$X CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
-          echo "COMMON=$COMMON" >> "$GITHUB_ENV"
-          if [ "$FRAGMENTS" = "0" ]; then
+          echo "WF_COMMON=$COMMON" >> "$GITHUB_ENV"
+          if [ "$WF_FRAGMENTS" = "0" ]; then
             make $COMMON vayu_user_defconfig
           else
             make $COMMON vendor/sm8150-perf_defconfig
@@ -149,7 +152,7 @@ jobs:
             done
             make $COMMON olddefconfig
           fi
-          if [ "$DISABLE_LTO" = "true" ]; then
+          if [ "$WF_DISABLE_LTO" = "true" ]; then
             for o in LTO_CLANG LTO THINLTO CFI_CLANG_SHADOW CFI_CLANG CFI; do scripts/config --file out/.config -d $o; done
             scripts/config --file out/.config -e LTO_NONE
             make $COMMON olddefconfig
@@ -160,6 +163,9 @@ jobs:
         working-directory: kernel
         run: |
           export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
+          # Make sure none of the workflow's own variables are visible to the kernel build.
+          # (DISABLE_LTO in particular is read by Android kernel Makefiles.)
+          unset DISABLE_LTO ANDROID KERNEL_NAME BRANCH_OVERRIDE CLANG_OVERRIDE CLANG TOOLCHAIN FRAGMENTS COMMON
           JOBS=$(nproc)
           # Resource monitor: prints memory/disk/load and the last build line every 2 min, so if the
           # runner is killed, the last lines of this step log show what the machine was doing.
@@ -171,12 +177,12 @@ jobs:
           ) &
           MON=$!
           trap 'kill $MON 2>/dev/null || true' EXIT
-          if ! make -j"$JOBS" $COMMON Image dtbs > "$GITHUB_WORKSPACE/build.log" 2>&1; then
+          if ! make -j"$JOBS" $WF_COMMON Image dtbs > "$GITHUB_WORKSPACE/build.log" 2>&1; then
             echo "---- first errors ----"; grep -m15 -E 'error:|Error ' "$GITHUB_WORKSPACE/build.log" || true
             echo "---- last 60 lines ----"; tail -60 "$GITHUB_WORKSPACE/build.log"
             exit 1
           fi
-          make -j"$JOBS" $COMMON dtbo.img > "$GITHUB_WORKSPACE/build_dtbo.log" 2>&1 || echo "::warning::dtbo.img was not built; the zip will keep the current dtbo"
+          make -j"$JOBS" $WF_COMMON dtbo.img > "$GITHUB_WORKSPACE/build_dtbo.log" 2>&1 || echo "::warning::dtbo.img was not built; the zip will keep the current dtbo"
           ls -lh out/arch/arm64/boot/
 
       - name: Package AnyKernel3 zip
@@ -223,8 +229,8 @@ jobs:
           dump_boot;
           write_boot;
           EOF
-          sed -i "s|@KSTR@|${KERNEL_NAME} for vayu (${ANDROID})|" anykernel.sh
-          ZIP="${KERNEL_NAME}-vayu-${ANDROID}-$(date +%Y%m%d-%H%M).zip"
+          sed -i "s|@KSTR@|${WF_KERNEL_NAME} for vayu (${WF_ANDROID})|" anykernel.sh
+          ZIP="${WF_KERNEL_NAME}-vayu-${WF_ANDROID}-$(date +%Y%m%d-%H%M).zip"
           rm -rf .git .github
           zip -r9 "$GITHUB_WORKSPACE/$ZIP" . -x README.md > /dev/null
           echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
