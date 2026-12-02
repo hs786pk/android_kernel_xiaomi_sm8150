@@ -262,7 +262,42 @@ jobs:
       - name: Debug get_anon_bdev
         working-directory: kernel
         run: sed -n '955,1040p' fs/super.c
-        
+      - name: Fix get_anon_bdev for 4.14 IDA API
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/super.c'
+          s = open(p).read()
+          pat = re.compile(r'int get_anon_bdev\(dev_t \*p\)\n\{\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT.*?#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n\tint dev;\n', re.S)
+          new = '''int get_anon_bdev(dev_t *p)
+          {
+          \tint dev;
+
+          #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          \tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
+          \t\tif (susfs_is_current_ksu_domain()) {
+          \t\t\tdev = ida_alloc_range(&unnamed_dev_ida, DEFAULT_KSU_MNT_MINOR_DEV,
+          \t\t\t\t\t(1 << MINORBITS) - 1, GFP_ATOMIC);
+          \t\t\tif (dev == -ENOSPC)
+          \t\t\t\tdev = -EMFILE;
+          \t\t\tif (dev < 0)
+          \t\t\t\treturn dev;
+          \t\t\t*p = MKDEV(0, dev);
+          \t\t\treturn 0;
+          \t\t}
+          \t}
+          #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          '''
+          new = new.replace('\n          ', '\n')
+          s2, n = pat.subn(lambda m: new, s, count=1)
+          if n != 1:
+              raise SystemExit("get_anon_bdev block not found - fix not applied")
+          open(p, 'w').write(s2)
+          print("fixed get_anon_bdev")
+          PYEOF
+          sed -n '/^int get_anon_bdev/,/^EXPORT_SYMBOL(get_anon_bdev)/p' fs/super.c        
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
         working-directory: kernel
