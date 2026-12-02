@@ -43,6 +43,15 @@ jobs:
           sudo apt-get clean
           df -h /
 
+      - name: Add swap (headroom for the LTO link)
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 10G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
       - name: Resolve target
         id: t
         run: |
@@ -132,7 +141,17 @@ jobs:
         run: |
           export PATH="$HOME/clang/bin:$PATH"
           export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
-          JOBS=$(( $(nproc) * 2 ))
+          JOBS=$(nproc)
+          # Resource monitor: prints memory/disk/load and the last build line every 2 min, so if the
+          # runner is killed, the last lines of this step log show what the machine was doing.
+          (
+            while sleep 120; do
+              echo "[monitor $(date +%T)] $(free -m | awk 'NR==2{print "mem used/total MB: "$3"/"$2}') $(free -m | awk 'NR==3{print "swap used MB: "$3}') | $(df -h / | awk 'NR==2{print "disk avail: "$4}') | load: $(cut -d' ' -f1-3 /proc/loadavg)"
+              echo "[monitor] last build line: $(tail -n 1 "$GITHUB_WORKSPACE/build.log" 2>/dev/null | cut -c1-120)"
+            done
+          ) &
+          MON=$!
+          trap 'kill $MON 2>/dev/null || true' EXIT
           if ! make -j"$JOBS" $COMMON Image dtbs > "$GITHUB_WORKSPACE/build.log" 2>&1; then
             echo "---- first errors ----"; grep -m15 -E 'error:|Error ' "$GITHUB_WORKSPACE/build.log" || true
             echo "---- last 60 lines ----"; tail -60 "$GITHUB_WORKSPACE/build.log"
