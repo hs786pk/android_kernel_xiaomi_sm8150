@@ -236,7 +236,6 @@ jobs:
           if [ -n "$(find . -name '*.rej')" ]; then
             echo "::error::SUSFS core patch has rejected hunks:"; find . -name '*.rej'; exit 1
           fi
-          bash "$RUNNER_TEMP/nongki/Patches/susfs_inline_hook_patches.sh"
           echo "SUSFS in tree: $(grep -m1 'define SUSFS_VERSION' include/linux/susfs.h)"
 
       - name: Integrate BakaSU (replaces the bundled KernelSU-Next)
@@ -252,6 +251,14 @@ jobs:
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s')"
           ls -l drivers/kernelsu
+
+      - name: Apply SUSFS inline hooks
+        if: ${{ inputs.susfs }}
+        working-directory: kernel
+        run: |
+          # Must run AFTER BakaSU is in drivers/kernelsu: the script only adds the setresuid hook
+          # (kernel/sys.c) when it finds ksu_handle_setresuid in drivers/kernelsu.
+          bash "$RUNNER_TEMP/nongki/Patches/susfs_inline_hook_patches.sh"
 
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
@@ -271,15 +278,8 @@ jobs:
             set -- $h
             if grep -q "$1" "$2"; then echo "hook ok:      $1 ($2)"; else echo "::error::missing SUSFS inline hook $1 in $2"; miss=1; fi
           done
-          # susfs_* functions BakaSU calls that this kernel's susfs files do not provide
-          grep -rhoE '\bsusfs_[a-z_0-9]+' KernelSU/kernel --include=*.c --include=*.h | sort -u > /tmp/bk.txt
-          grep -rhoE '\bsusfs_[a-z_0-9]+' include/linux/susfs.h include/linux/susfs_def.h fs/susfs.c | sort -u > /tmp/k.txt
-          comm -23 /tmp/bk.txt /tmp/k.txt > /tmp/missing.txt
-          if [ -s /tmp/missing.txt ]; then
-            echo "::warning::BakaSU uses SUSFS functions this kernel's SUSFS does not have (kernel side is older than BakaSU expects): $(tr '\n' ' ' < /tmp/missing.txt)"
-          fi
           if [ "$miss" = 1 ]; then
-            echo "::error::The kernel's SUSFS patches are not in the form BakaSU's SUSFS mode requires. Update the kernel-side SUSFS patch (gitlab.com/simonpunk/susfs4ksu) or run with the susfs option off."
+            echo "::error::The kernel's SUSFS patches are not in the form BakaSU's SUSFS mode requires. Check the 'Apply SUSFS inline hooks' step log above, or run with the susfs option off."
             exit 1
           fi
 
