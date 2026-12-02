@@ -387,7 +387,13 @@ jobs:
           echo "=== leftover old IDA API in fs/ ==="
           grep -rn "ida_pre_get\|ida_get_new_above\|ida_remove\|mnt_id_lock\|unnamed_dev_lock" fs/*.c || true
           echo "=== fixed functions ==="
-          sed -n '/^static int mnt_alloc_group_id/,/^void mnt_release_group_id/p' fs/namespace.c          
+          sed -n '/^static int mnt_alloc_group_id/,/^void mnt_release_group_id/p' fs/namespace.c   
+      - name: Debug task_mmu.c
+        working-directory: kernel
+        run: |
+          echo "=== lines 790-880 ==="; sed -n '790,880p' fs/proc/task_mmu.c
+          echo "=== susfs/ksu mentions ==="; grep -n -i "susfs\|ksu" fs/proc/task_mmu.c
+          echo "=== functions with rollup_mode ==="; grep -n "rollup_mode\|__show_smap\|smap_gather_stats\|show_smap" fs/proc/task_mmu.c          
       - name: Check SUSFS kernel side (BakaSU requirements)
         if: ${{ inputs.susfs }}
         working-directory: kernel
