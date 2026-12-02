@@ -17,6 +17,11 @@ on:
         description: "Optional: build this branch instead of the default for the chosen Android version"
         type: string
         default: ""
+      toolchain:
+        description: "Compiler: auto = try AOSP clang (10 min cap) then Ubuntu clang-18; apt-clang-18 = skip the AOSP download (fast)"
+        type: choice
+        default: auto
+        options: [auto, aosp, apt-clang-18]
       clang_version:
         description: "Optional: AOSP clang version, e.g. r547379 (blank = default for the chosen Android version)"
         type: string
@@ -88,32 +93,47 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils \
             dwarves git curl rsync device-tree-compiler python3 libncurses-dev \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi > /dev/null
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi clang-18 lld-18 llvm-18 > /dev/null
           nproc; free -h | head -2
 
-      - name: Get clang (AOSP, fallback Proton)
+      - name: Get toolchain (AOSP clang, or Ubuntu clang-18)
         env:
           CLANG: ${{ steps.t.outputs.clang }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
         run: |
-          mkdir -p "$HOME/clang"
-          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG}.tar.gz"
-          if curl -fL --retry 3 -o "$HOME/clang.tgz" "$URL" && tar -xzf "$HOME/clang.tgz" -C "$HOME/clang" && [ -x "$HOME/clang/bin/clang" ]; then
-            echo "Using AOSP clang $CLANG"
-          else
-            echo "::warning::AOSP clang $CLANG unavailable, falling back to Proton Clang"
-            rm -rf "$HOME/clang"
-            git clone --depth=1 https://github.com/kdrag0n/proton-clang "$HOME/clang"
+          use_aosp=0
+          if [ "$TOOLCHAIN" != "apt-clang-18" ]; then
+            mkdir -p "$HOME/clang"
+            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG}.tar.gz"
+            if curl -fL --retry 2 --connect-timeout 30 --max-time 600 -o "$HOME/clang.tgz" "$URL" \
+               && tar -xzf "$HOME/clang.tgz" -C "$HOME/clang" && [ -x "$HOME/clang/bin/clang" ]; then
+              use_aosp=1
+            else
+              rm -rf "$HOME/clang" "$HOME/clang.tgz"
+            fi
           fi
-          "$HOME/clang/bin/clang" --version | head -1
-          "$HOME/clang/bin/ld.lld" --version
+          if [ "$use_aosp" = 1 ]; then
+            echo "Using AOSP clang $CLANG"
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+            echo "CLANG_SUFFIX=" >> "$GITHUB_ENV"
+            "$HOME/clang/bin/clang" --version | head -1
+          else
+            if [ "$TOOLCHAIN" = "aosp" ]; then
+              echo "::error::AOSP clang $CLANG could not be downloaded and toolchain=aosp was requested"; exit 1
+            fi
+            echo "::notice::Using Ubuntu clang-18 (AOSP clang $CLANG was not requested or could not be downloaded)"
+            echo "CLANG_SUFFIX=-18" >> "$GITHUB_ENV"
+            clang-18 --version | head -1
+            ld.lld-18 --version
+          fi
 
       - name: Configure kernel
         working-directory: kernel
         env:
           FRAGMENTS: ${{ steps.t.outputs.fragments }}
         run: |
-          export PATH="$HOME/clang/bin:$PATH"
-          COMMON="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+          X="$CLANG_SUFFIX"   # "" for AOSP clang (on PATH), "-18" for Ubuntu's clang-18
+          COMMON="O=out ARCH=arm64 CC=clang$X LD=ld.lld$X AR=llvm-ar$X NM=llvm-nm$X OBJCOPY=llvm-objcopy$X OBJDUMP=llvm-objdump$X STRIP=llvm-strip$X CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
           echo "COMMON=$COMMON" >> "$GITHUB_ENV"
           if [ "$FRAGMENTS" = "0" ]; then
             make $COMMON vayu_user_defconfig
@@ -139,7 +159,6 @@ jobs:
       - name: Build (Image, dtbs, dtbo.img)
         working-directory: kernel
         run: |
-          export PATH="$HOME/clang/bin:$PATH"
           export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
           JOBS=$(nproc)
           # Resource monitor: prints memory/disk/load and the last build line every 2 min, so if the
