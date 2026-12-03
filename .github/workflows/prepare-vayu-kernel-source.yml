@@ -337,6 +337,8 @@ jobs:
           git -C KernelSU checkout "$SHA"
           # One clean commit without the old history (a shallow clone cannot be pushed to a new repo otherwise).
           git checkout --orphan prepared
+          # Old workflow files are not copied: pushing them would need a token with the "workflow" scope.
+          rm -rf .github/workflows
           git add -A
           git commit -qm "Infinity Kernel: BakaSU + SUSFS v2.4.0 inline hooks (4.14 fixes)"
           git push "https://x-access-token:${TARGET_REPO_TOKEN}@github.com/${WF_TARGET_REPO}.git" "HEAD:refs/heads/$WF_OUTPUT_BRANCH" --force
