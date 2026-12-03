@@ -1,0 +1,343 @@
+name: Prepare vayu kernel source (BakaSU + SUSFS) - run ONCE
+
+# Run this once. It patches the kernel source (SUSFS v2.4.0 + BakaSU inline hooks + 4.14 fixes)
+# and pushes the result to a new branch in your repo. After that, use the build workflow only.
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: "Branch to take the source from"
+        type: string
+        default: "15.0"
+      target_repo:
+        description: "Repo that will receive the patched source, as owner/name (e.g. hs786pk/Infinity-Kernel)"
+        type: string
+        default: "hs786pk/Infinity-Kernel"
+      output_branch:
+        description: "Branch name inside the target repo"
+        type: string
+        default: "15.0-bakasu-susfs"
+      bakasu_ref:
+        description: "Optional: BakaSU tag/branch/commit (blank = latest main)"
+        type: string
+        default: ""
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      WF_SOURCE_BRANCH: ${{ inputs.source_branch }}
+      WF_TARGET_REPO: ${{ inputs.target_repo }}
+      TARGET_REPO_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+      WF_OUTPUT_BRANCH: ${{ inputs.output_branch }}
+      WF_BAKASU_REF: ${{ inputs.bakasu_ref }}
+      NONGKI_COMMIT: 3bffd48aac83d280856740ca07f0cf972f78d12d
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_branch }}
+          path: kernel
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Strip old SUSFS/KernelSU hooks and apply SUSFS v2.4.0 core patch
+        working-directory: kernel
+        run: |
+          cat > "$RUNNER_TEMP/strip_ksu_susfs.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Remove KernelSU / SUSFS hooks from a kernel source tree so a fresh SUSFS patch + BakaSU hooks apply cleanly."""
+          import os, re, sys
+
+          root = sys.argv[1]
+          OPEN = re.compile(r'^\s*#\s*(if|ifdef|ifndef)\b(.*)$')
+          ELSE = re.compile(r'^\s*#\s*else\b')
+          ELIF = re.compile(r'^\s*#\s*elif\b')
+          ENDIF = re.compile(r'^\s*#\s*endif\b')
+          KSU = re.compile(r'CONFIG_KSU')
+
+          def polarity(kind, cond):
+              if kind == 'ifndef':
+                  return False
+              if kind == 'if' and re.fullmatch(r'\s*!\s*defined\s*\(?\s*CONFIG_KSU\w*\s*\)?\s*', cond):
+                  return False
+              return True
+
+          def process(lines, path):
+              out, stack, changed = [], [], False
+              for ln in lines:
+                  m = OPEN.match(ln)
+                  if m:
+                      kind, cond = m.group(1), m.group(2)
+                      if KSU.search(cond):
+                          stack.append(dict(ksu=True, pos=polarity(kind, cond), in_else=False))
+                          changed = True
+                          continue
+                      stack.append(dict(ksu=False))
+                      if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack[:-1]):
+                          continue
+                      out.append(ln); continue
+                  top = stack[-1] if stack else None
+                  if top is not None and top['ksu']:
+                      if ELIF.match(ln):
+                          raise SystemExit(f"{path}: #elif inside a CONFIG_KSU block - handle by hand: {ln.strip()}")
+                      if ELSE.match(ln):
+                          top['in_else'] = True
+                          continue
+                      if ENDIF.match(ln):
+                          stack.pop(); continue
+                  elif ENDIF.match(ln) and stack:
+                      stack.pop()
+                      if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack):
+                          continue
+                      out.append(ln); continue
+                  if any(s.get('ksu') and ((s['pos'] and not s['in_else']) or (not s['pos'] and s['in_else'])) for s in stack):
+                      continue
+                  out.append(ln)
+              if stack:
+                  raise SystemExit(f"{path}: unbalanced preprocessor blocks")
+              return out, changed
+
+          for rel in ('drivers/kernelsu', 'KernelSU'):
+              os.system("rm -rf '%s'" % os.path.join(root, rel))
+
+          touched = []
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp or dp.startswith(os.path.join(root, 'out')):
+                  continue
+              for f in fn:
+                  if not f.endswith(('.c', '.h', '.S')):
+                      continue
+                  p = os.path.join(dp, f)
+                  try:
+                      txt = open(p, encoding='utf-8', errors='surrogateescape').read()
+                  except OSError:
+                      continue
+                  if 'CONFIG_KSU' not in txt:
+                      continue
+                  lines = txt.splitlines(keepends=True)
+                  new, changed = process(lines, p)
+                  if changed:
+                      open(p, 'w', encoding='utf-8', errors='surrogateescape').write(''.join(new))
+                      touched.append(os.path.relpath(p, root))
+          print("stripped CONFIG_KSU blocks in %d files" % len(touched))
+          for t in sorted(touched): print("  " + t)
+
+          for rel in ('fs/susfs.c', 'include/linux/susfs.h', 'include/linux/susfs_def.h', 'drivers/kernelsu', 'KernelSU',
+                      'fs/notify/susfs_fsnotify_compat.c'):
+              p = os.path.join(root, rel)
+              if os.path.isdir(p) or os.path.islink(p):
+                  os.system("rm -rf '%s'" % p)
+              elif os.path.exists(p):
+                  os.remove(p)
+          for rel, pat in (('fs/Makefile', r'susfs'), ('drivers/Makefile', r'kernelsu'), ('drivers/Kconfig', r'kernelsu')):
+              p = os.path.join(root, rel)
+              if os.path.exists(p):
+                  l = open(p).read().splitlines(keepends=True)
+                  n = [x for x in l if not re.search(pat, x)]
+                  if len(n) != len(l):
+                      open(p, 'w').writelines(n); print("cleaned", rel, "(%d lines)" % (len(l) - len(n)))
+          PYEOF
+          python3 "$RUNNER_TEMP/strip_ksu_susfs.py" .
+          python3 - <<'PYEOF'
+          p = 'fs/readdir.c'
+          s = open(p).read()
+          a = "\t\treturn -EBADF;\n\terror = iterate_dir(f.file, &buf.ctx);"
+          open(p, 'w').write(s.replace(a, "\t\treturn -EBADF;\n\n\terror = iterate_dir(f.file, &buf.ctx);"))
+          PYEOF
+          mkdir -p "$RUNNER_TEMP/nongki"
+          curl -fsSL "https://codeload.github.com/JackA1ltman/NonGKI_Kernel_Build_2nd/tar.gz/$NONGKI_COMMIT" \
+            | tar -xz -C "$RUNNER_TEMP/nongki" --strip-components=1
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$RUNNER_TEMP/nongki/Patches/Patch/susfs_patch_to_4.14.patch" || true
+          if [ -n "$(find . -name '*.rej')" ]; then
+            echo "::error::SUSFS core patch has rejected hunks:"; find . -name '*.rej'; exit 1
+          fi
+          echo "SUSFS in tree: $(grep -m1 'define SUSFS_VERSION' include/linux/susfs.h)"
+
+      - name: Integrate BakaSU
+        working-directory: kernel
+        run: |
+          rm -rf drivers/kernelsu KernelSU
+          git clone https://github.com/Baka-SU/BakaSU KernelSU
+          if [ -n "$WF_BAKASU_REF" ]; then git -C KernelSU checkout "$WF_BAKASU_REF"; fi
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s')"
+          ls -l drivers/kernelsu
+
+      - name: Apply SUSFS inline hooks
+        working-directory: kernel
+        run: bash "$RUNNER_TEMP/nongki/Patches/susfs_inline_hook_patches.sh"
+
+      - name: Fix get_anon_bdev for 4.14 IDA API
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/super.c'
+          s = open(p).read()
+          pat = re.compile(r'int get_anon_bdev\(dev_t \*p\)\n\{\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT.*?#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n\tint dev;\n', re.S)
+          new = "\n".join([
+          "int get_anon_bdev(dev_t *p)",
+          "{",
+          "\tint dev;",
+          "",
+          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {",
+          "\t\tif (susfs_is_current_ksu_domain()) {",
+          "\t\t\tdev = ida_alloc_range(&unnamed_dev_ida, DEFAULT_KSU_MNT_MINOR_DEV,",
+          "\t\t\t\t\t(1 << MINORBITS) - 1, GFP_ATOMIC);",
+          "\t\t\tif (dev == -ENOSPC)",
+          "\t\t\t\tdev = -EMFILE;",
+          "\t\t\tif (dev < 0)",
+          "\t\t\t\treturn dev;",
+          "\t\t\t*p = MKDEV(0, dev);",
+          "\t\t\treturn 0;",
+          "\t\t}",
+          "\t}",
+          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          ""])
+          s2, n = pat.subn(lambda m: new, s, count=1)
+          if n != 1:
+              raise SystemExit("get_anon_bdev block not found - fix not applied")
+          open(p, 'w').write(s2)
+          print("fixed get_anon_bdev")
+          PYEOF
+          sed -n '/^int get_anon_bdev/,/^EXPORT_SYMBOL(get_anon_bdev)/p' fs/super.c
+
+      - name: Fix namespace.c for 4.14 IDA API
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/namespace.c'
+          s = open(p).read()
+
+          def fix(pat, repl, s, name, required=True):
+              s2, n = re.subn(pat, lambda m: repl(m) if callable(repl) else repl, s, count=1, flags=re.S)
+              if n != 1:
+                  if required:
+                      raise SystemExit("namespace.c fix NOT applied: " + name)
+                  print("skipped (not found):", name)
+                  return s
+              print("fixed:", name)
+              return s2
+
+          new_alloc = "\n".join([
+          "static int mnt_alloc_group_id(struct mount *mnt)",
+          "{",
+          "\tint res;",
+          "",
+          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "\tif (susfs_is_current_ksu_domain()) {",
+          "\t\tres = ida_alloc_min(&mnt_group_ida, DEFAULT_KSU_MNT_GROUP_ID, GFP_KERNEL);",
+          "\t\tif (res < 0)",
+          "\t\t\treturn res;",
+          "\t\tmnt->mnt_group_id = res;",
+          "\t\treturn 0;",
+          "\t}",
+          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "",
+          "\tres = ida_alloc_min(&mnt_group_ida, 1, GFP_KERNEL);",
+          "\tif (res < 0)",
+          "\t\treturn res;",
+          "\tmnt->mnt_group_id = res;",
+          "\treturn 0;",
+          "}",
+          ""])
+          s = fix(r'static int mnt_alloc_group_id\(struct mount \*mnt\)\n\{.*?\n\}\n', new_alloc, s, "mnt_alloc_group_id")
+
+          new_rel = "\n".join([
+          "void mnt_release_group_id(struct mount *mnt)",
+          "{",
+          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          "\tif (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT))",
+          "\t\treturn;",
+          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+          ""])
+          s = fix(r'void mnt_release_group_id\(struct mount \*mnt\)\n\{\n', new_rel, s, "mnt_release_group_id")
+
+          s = fix(r'#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tif \(susfs_is_current_ksu_domain\(\)\) \{\n\t\tdo \{.*?#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n',
+                  '', s, "stray old-API block", required=False)
+
+          new_id = "\n".join([
+          "static int susfs_mnt_alloc_ksu_id(struct mount *mnt)",
+          "{",
+          "\tint res = ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL);",
+          "",
+          "\tif (res < 0)",
+          "\t\treturn res;",
+          "\tmnt->mnt_id = res;",
+          "\treturn 0;",
+          "}",
+          ""])
+          s = fix(r'static int susfs_mnt_alloc_ksu_id\(struct mount \*mnt\)\n\{.*?\n\}\n', new_id, s, "susfs_mnt_alloc_ksu_id")
+
+          s = fix(r'(\.owner\s*=\s*mntns_owner,\n)(.*?#endif // #ifdef CONFIG_KSU_SUSFS\n)\s*\};\n',
+                  lambda m: m.group(1) + "};\n\n" + m.group(2), s, "mntns_operations")
+
+          open(p, 'w').write(s)
+          PYEOF
+          echo "=== leftover old IDA API in fs/ ==="
+          grep -rn "ida_pre_get\|ida_get_new_above\|ida_remove\|mnt_id_lock\|unnamed_dev_lock" fs/*.c || true
+
+      - name: Fix task_mmu.c smap_gather_stats hook
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          p = 'fs/proc/task_mmu.c'
+          s = open(p).read()
+          pat = r'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\) \{\n\t\tif \(!rollup_mode\).*?\t\tgoto skip_sus_map_walk;\n\t\}\n#endif\n'
+          new = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                 "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                 "\t\treturn;\n"
+                 "#endif\n")
+          s, n = re.subn(pat, lambda m: new, s, count=1, flags=re.S)
+          if n != 1:
+              raise SystemExit("task_mmu.c: smap_gather_stats hook not found - fix not applied")
+          s, n2 = re.subn(r'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif\n', '', s, count=1)
+          if n2 != 1:
+              raise SystemExit("task_mmu.c: skip_sus_map_walk label not found")
+          open(p, 'w').write(s)
+          print("fixed task_mmu.c")
+          PYEOF
+          grep -n "skip_sus_map_walk" fs/proc/task_mmu.c || echo "no leftover label"
+
+      - name: Check SUSFS kernel side (BakaSU requirements)
+        working-directory: kernel
+        run: |
+          for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h; do
+            [ -f "$f" ] || { echo "::error::$f not found"; exit 1; }
+          done
+          grep -m1 SUSFS_VERSION include/linux/susfs.h
+          miss=0
+          for h in "ksu_handle_setresuid kernel/sys.c" "ksu_handle_execveat fs/exec.c" "ksu_handle_faccessat fs/open.c" \
+                   "ksu_handle_sys_read fs/read_write.c" "ksu_handle_stat fs/stat.c" "ksu_handle_vfs_fstat fs/stat.c" \
+                   "ksu_handle_sys_reboot kernel/reboot.c" "ksu_handle_input_handle_event drivers/input/input.c"; do
+            set -- $h
+            if grep -q "$1" "$2"; then echo "hook ok:      $1 ($2)"; else echo "::error::missing SUSFS inline hook $1 in $2"; miss=1; fi
+          done
+          [ "$miss" = 0 ] || exit 1
+
+      - name: Save patched source to the target repo
+        working-directory: kernel
+        run: |
+          [ -n "$TARGET_REPO_TOKEN" ] || { echo "::error::Secret TARGET_REPO_TOKEN is missing. Add it in Settings > Secrets and variables > Actions."; exit 1; }
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          # BakaSU must stay a real git clone, so it is stored as a submodule (a link), not copied files.
+          SHA=$(git -C KernelSU rev-parse HEAD)
+          rm -rf KernelSU
+          git submodule add --force https://github.com/Baka-SU/BakaSU KernelSU
+          git -C KernelSU checkout "$SHA"
+          # One clean commit without the old history (a shallow clone cannot be pushed to a new repo otherwise).
+          git checkout --orphan prepared
+          git add -A
+          git commit -qm "Infinity Kernel: BakaSU + SUSFS v2.4.0 inline hooks (4.14 fixes)"
+          git push "https://x-access-token:${TARGET_REPO_TOKEN}@github.com/${WF_TARGET_REPO}.git" "HEAD:refs/heads/$WF_OUTPUT_BRANCH" --force
+          echo "Done. Patched source is on $WF_TARGET_REPO branch $WF_OUTPUT_BRANCH"
